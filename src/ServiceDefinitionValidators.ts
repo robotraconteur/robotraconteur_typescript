@@ -226,8 +226,14 @@ function verifyPodField(t: TypeDefinition, where: string, c: VerifyContext): voi
     if (r.kind !== "pod" && r.kind !== "namedarray") fail(`Invalid pod field type for ${where}`);
 }
 
-function namedArrayPrimitive(e: EntryDefinition, def: ServiceDefinition, defs: Map<string, ServiceDefinition>, path: Set<EntryDefinition>): string
+/**
+ * The numeric type of a namedarray. done holds the namedarrays already checked: walking every path took 2^N steps
+ * for a chain where each namedarray uses the earlier one twice (as Core CORE-FS-1)
+ */
+function namedArrayPrimitive(e: EntryDefinition, def: ServiceDefinition, defs: Map<string, ServiceDefinition>, path: Set<EntryDefinition>, done: Map<EntryDefinition, string> = new Map()): string
 {
+    const known = done.get(e);
+    if (known !== undefined) return known;
     if (path.has(e)) fail(`Recursive namedarray "${e.name}"`);
     path.add(e);
     let prim: string | undefined;
@@ -240,27 +246,31 @@ function namedArrayPrimitive(e: EntryDefinition, def: ServiceDefinition, defs: M
         {
             const r = resolve(p, def, defs);
             if (r.kind !== "namedarray") fail(`Invalid namedarray field "${m.name}"`);
-            p = namedArrayPrimitive(r.entry!, r.def, defs, path);
+            p = namedArrayPrimitive(r.entry!, r.def, defs, path, done);
         }
         if (prim !== undefined && p !== prim) fail(`Namedarray "${e.name}" must use a single numeric type`);
         prim = p;
     }
     path.delete(e);
     if (prim === undefined) fail(`Namedarray "${e.name}" has no fields`);
+    done.set(e, prim);
     return prim;
 }
 
-function verifyPodRecursion(e: EntryDefinition, def: ServiceDefinition, defs: Map<string, ServiceDefinition>, path: Set<EntryDefinition>): void
+/** done holds the pods already checked, so each is walked once instead of once per path (as Core CORE-FS-1) */
+function verifyPodRecursion(e: EntryDefinition, def: ServiceDefinition, defs: Map<string, ServiceDefinition>, path: Set<EntryDefinition>, done: Set<EntryDefinition> = new Set()): void
 {
+    if (done.has(e)) return;
     if (path.has(e)) fail(`Recursive pod "${e.name}"`);
     path.add(e);
     for (const m of e.members)
     {
         if (NUMERIC.has(m.type!.type)) continue;
         const r = resolve(m.type!.type, def, defs);
-        if (r.kind === "pod") verifyPodRecursion(r.entry!, r.def, defs, path);
+        if (r.kind === "pod") verifyPodRecursion(r.entry!, r.def, defs, path, done);
     }
     path.delete(e);
+    done.add(e);
 }
 
 function verifyMember(m: MemberDefinition, c: VerifyContext): void
@@ -324,10 +334,21 @@ function memberSignature(m: MemberDefinition, def: ServiceDefinition, defs: Map<
 
 function verifyImplements(e: EntryDefinition, c: VerifyContext): void
 {
+    // As in Core, an object implements directly every type that the types it implements inherit
+    const direct = new Set(e.implements.map((name) =>
+    {
+        const r = resolve(name, c.def, c.defs);
+        return r.def.name + "." + r.name;
+    }));
     for (const name of e.implements)
     {
         const r = resolve(name, c.def, c.defs);
         if (r.kind !== "object") fail(`Object "${e.name}" implements non-object "${name}"`);
+        for (const inherited of r.entry!.implements)
+        {
+            const r2 = resolve(inherited, r.def, c.defs);
+            if (!direct.has(r2.def.name + "." + r2.name)) fail(`Object "${e.name}" does not implement inherited type "${r2.def.name}.${r2.name}"`);
+        }
         for (const m of r.entry!.members)
         {
             const own = e.members.find((x) => x.name === m.name);
@@ -403,6 +424,8 @@ export function verifyServiceDefinition(def: ServiceDefinition, others: Iterable
     {
         verifyName(e.name, "enum");
         verifyUnique(e.values.map((x) => x.name), `enum "${e.name}"`);
+        // Values must be unique too, as in Core
+        verifyUnique(e.values.map((x) => String(x.value)), `enum "${e.name}" values`);
         for (const v of e.values)
         {
             verifyName(v.name, "enum value");
